@@ -7,3 +7,10 @@
 
 # Ignore Rudra binary files
 rudra
+rudra.exe
+rudra_lusb0
+rudra_lusb0.exe
+
+# Ignore build and release output directories
+build/
+release/

@@ -18,13 +18,27 @@
  * along with program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <libusb-1.0/libusb.h>
 #include <stdbool.h>
 #include "usbComm.h"
-#include <unistd.h>
 #include <string.h> // for strlen
 #include <stdlib.h> // for malloc
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+void portableSleepMs(unsigned int ms)
+{
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    usleep(ms * 1000u);
+#endif
+}
 
 int cstCmd(char* cmd)
 {
@@ -50,7 +64,42 @@ int cstCmd(char* cmd)
 }
 
 
-bool isDeviceConnected(libusbAPI *api, USB *dev) 
+static int claimTargetInterface(libusb_device_handle *handle)
+{
+#ifndef _WIN32
+    int active = libusb_kernel_driver_active(handle, 0);
+    if (active == 1)
+    {
+        int detach = libusb_detach_kernel_driver(handle, 0);
+        if (detach != LIBUSB_SUCCESS)
+        {
+            printf("[!] Failed to detach kernel driver: %s\n", libusb_error_name(detach));
+            return detach;
+        }
+    }
+#endif
+
+    int claim = libusb_claim_interface(handle, 0);
+    if (claim != LIBUSB_SUCCESS)
+    {
+        printf("[!] Failed to claim interface 0: %s\n", libusb_error_name(claim));
+        return claim;
+    }
+
+    return LIBUSB_SUCCESS;
+}
+
+void closeDevice(libusbAPI *api)
+{
+    if (api && api->handle)
+    {
+        libusb_release_interface(api->handle, 0);
+        libusb_close(api->handle);
+        api->handle = NULL;
+    }
+}
+
+static bool openMatchingDevice(libusbAPI *api, USB *dev, bool checkChange, uint8_t oldBus, uint8_t oldAddr, const char *oldSerial)
 {
     libusb_device** device_list = NULL;
     ssize_t device_count = 0;
@@ -68,25 +117,109 @@ bool isDeviceConnected(libusbAPI *api, USB *dev)
         struct libusb_device_descriptor desc;
         if (libusb_get_device_descriptor(device_list[i], &desc) == 0) 
         {
-            if (desc.idVendor == dev->vid && desc.idProduct == dev->pid)
+            if (desc.idVendor == dev->vid && isSupportedPid(dev, desc.idProduct))
             {
-                int open_result = libusb_open(device_list[i], &api->handle);
+                uint8_t bus = libusb_get_bus_number(device_list[i]);
+                uint8_t addr = libusb_get_device_address(device_list[i]);
+
+                if (checkChange && bus == oldBus && addr == oldAddr)
+                {
+                    continue;
+                }
+
+                libusb_device_handle *handle = NULL;
+                int open_result = libusb_open(device_list[i], &handle);
                 if (open_result == LIBUSB_SUCCESS) 
                 {
-                    libusb_free_device_list(device_list, 1); // Freeing the device list with 1
+                    char serial[sizeof(dev->serial)] = {0};
+                    if (desc.iSerialNumber != 0)
+                    {
+                        int slen = libusb_get_string_descriptor_ascii(handle, desc.iSerialNumber, (unsigned char *)serial, sizeof(serial) - 1);
+                        if (slen < 0)
+                        {
+                            serial[0] = '\0';
+                        }
+                    }
+
+                    if (checkChange && oldSerial && strcmp(oldSerial, "Host USB") != 0 &&
+                        strcmp(serial, oldSerial) == 0 && bus == oldBus && addr == oldAddr)
+                    {
+                        libusb_close(handle);
+                        continue;
+                    }
+
+                    if (claimTargetInterface(handle) != LIBUSB_SUCCESS)
+                    {
+                        libusb_close(handle);
+                        continue;
+                    }
+
+                    api->handle = handle;
+                    dev->pid = desc.idProduct;
+                    dev->bus = bus;
+                    dev->addr = addr;
+                    strncpy(dev->serial, serial, sizeof(dev->serial) - 1);
+                    dev->serial[sizeof(dev->serial) - 1] = '\0';
                     dev->isDev = true;
+                    dev->lastErr = LIBUSB_SUCCESS;
+
+                    libusb_free_device_list(device_list, 1);
                     return true;
                 }
                 else 
                 {
-                    printf("Failed to open device: %s\n", libusb_error_name(open_result));
+                    printf("Failed to open %04X:%04X: %s\n",
+                           desc.idVendor, desc.idProduct, libusb_error_name(open_result));
+#ifdef _WIN32
+                    if (open_result == LIBUSB_ERROR_NOT_SUPPORTED || open_result == LIBUSB_ERROR_ACCESS)
+                    {
+                        printf("Hint: Install WinUSB (or libusbK) for %04X:%04X via Zadig, or use rudra_lusb0.exe for libusb-win32.\n",
+                               desc.idVendor, desc.idProduct);
+                    }
+#endif
                 }
             }
         }
     }
 
-    libusb_free_device_list(device_list, 0); // Freeing device list
+    libusb_free_device_list(device_list, 1);
 
+    return false;
+}
+
+bool isDeviceConnected(libusbAPI *api, USB *dev) 
+{
+    return openMatchingDevice(api, dev, false, 0, 0, NULL);
+}
+
+bool reconnectDevice(libusbAPI *api, USB *dev, uint8_t oldBus, uint8_t oldAddr, const char *oldSerial, int timeoutMs)
+{
+    closeDevice(api);
+    dev->isDev = false;
+
+    int waited = 0;
+    const int stepMs = 100;
+    while (waited < timeoutMs)
+    {
+        if (openMatchingDevice(api, dev, true, oldBus, oldAddr, oldSerial))
+        {
+            printf("[+] Reconnected (%04X:%04X, bus %u addr %u, \"%s\")\n",
+                   dev->vid, dev->pid, dev->bus, dev->addr, dev->serial);
+            return true;
+        }
+        portableSleepMs((unsigned int)stepMs);
+        waited += stepMs;
+    }
+
+    // Fallback: accept the device even if bus/addr somehow stayed identical
+    if (openMatchingDevice(api, dev, false, 0, 0, NULL))
+    {
+        printf("[+] Reconnected (%04X:%04X, bus %u addr %u, \"%s\")\n",
+               dev->vid, dev->pid, dev->bus, dev->addr, dev->serial);
+        return true;
+    }
+
+    printf("[!] Timed out waiting for device to re-enumerate.\n");
     return false;
 }
 
@@ -157,12 +290,13 @@ int ctlTransfer(USB *dev, libusbAPI *api)
                                 dev->wValue, // wValue
                                 dev->wIndex, // wIndex
                                 dev->data, // Buffer to receive data
-                                sizeof(dev->data), // Size of the buffer
+                                (uint16_t)dev->sizeOfData, // Size of the buffer
                                 dev->readTime); // Timeout in milliseconds
 
     if (rdRes < 0) 
     {
         fprintf(stderr, "Control transfer failed: %s\n", libusb_error_name(rdRes));
+        return -1;
     } else 
     {
         printf("Received %d bytes:\n", rdRes);
@@ -179,10 +313,17 @@ int ctlTransfer(USB *dev, libusbAPI *api)
 
 int readData(USB *dev, libusbAPI *api)
 {
+	dev->read = 0;
+	if (!api || !api->handle)
+	{
+		dev->lastErr = LIBUSB_ERROR_NO_DEVICE;
+		return 1;
+	}
 	
 	int rdResult = libusb_bulk_transfer(api->handle, dev->endPointOUT, dev->data, dev->sizeOfData, &dev->read, dev->readTime);
+	dev->lastErr = rdResult;
 	
-	if (rdResult == LIBUSB_SUCCESS)
+	if (rdResult == LIBUSB_SUCCESS || (rdResult == LIBUSB_ERROR_TIMEOUT && dev->read > 0))
 	{
 #if DEBUGMODE == 1
         printf("readData(): rdResult: %d, dev->read:%d \n", rdResult, dev->read);
@@ -203,24 +344,48 @@ int readData(USB *dev, libusbAPI *api)
 	return 0;
 }
 
+void drainUsbIn(USB *dev, libusbAPI *api)
+{
+	if (!api || !api->handle)
+	{
+		return;
+	}
+	uint8_t buf[4160];
+	int transferred = 0;
+	for (int i = 0; i < 16; i++)
+	{
+		transferred = 0;
+		int res = libusb_bulk_transfer(api->handle, dev->endPointOUT, buf, (int)sizeof(buf), &transferred, 20);
+		if (res != LIBUSB_SUCCESS || transferred == 0)
+		{
+			break;
+		}
+	}
+}
+
 int sendData(USB *dev, libusbAPI *api)
 {
+	dev->transferred = 0;
+	if (!api || !api->handle)
+	{
+		dev->lastErr = LIBUSB_ERROR_NO_DEVICE;
+		return LIBUSB_ERROR_NO_DEVICE;
+	}
 	
     int transResult = libusb_bulk_transfer(api->handle, dev->endPointIN, dev->data, dev->sizeOfData, &dev->transferred, dev->transTime);
+    dev->lastErr = transResult;
     if (transResult == LIBUSB_SUCCESS) 
     {
-		
+#if DEBUGMODE == 1
         printf("Data sent successfully: %d\n", dev->transferred);
+#endif
     }
     else
     {
-        printf("Failed to send data: %s\n", libusb_error_name(transResult));
-        libusb_close(api->handle);
-        libusb_exit(api->ctx);
-        return 1;
+        printf("[!] Failed to send data: %s\n", libusb_error_name(transResult));
+        return transResult;
     }
 
-    // Close and exit
 #if DEBUGMODE == 1
     printf("\nsendData(): Send: %d \n", dev->transferred);
     for(int i = 0; i < dev->transferred; ++i)
@@ -229,6 +394,5 @@ int sendData(USB *dev, libusbAPI *api)
 	}
     printf("\n-----------------------------\n");
 #endif
-    //printf("libusb exit");
     return 0;
 }

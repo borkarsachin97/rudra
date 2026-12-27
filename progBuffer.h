@@ -30,6 +30,23 @@
 
 #define MAX_CACHE 0x00010000
 
+#define PROG_MAP_ADDR       0x81C05950u
+#define CMD_DESCR_0_ADDR    0x81C05954u
+#define CMD_DESCR_1_ADDR    0x81C05968u
+#define DATA_BUF_A_ADDR     0xA2000000u  /* loader's progMap.dataBufferA (32 KB) */
+#define DATA_BUF_B_ADDR     0xA2008000u  /* loader's progMap.dataBufferB (32 KB) */
+#define DATA_BUF_C_ADDR     0xA2010000u  /* loader's progMap.dataBufferC (32 KB) */
+#define FPC_PROG_CHUNK      0x00008000u  /* 32 KB (avoids 16-bit sh truncation of 0x10000 in loader FCS) */
+#define MAX_FLASH_SIZE      0x00400000u
+#define FPC_FCS_ENABLE      0x80000000u
+
+#define EV_FLASH_READY_0    0xF0
+#define EV_FLASH_READY_1    0xF1
+#define EV_FLASH_ERROR_0    0xE0
+#define EV_FLASH_ERROR_1    0xE1
+#define EV_FLASH_UNKNOWN_0  0xD0
+#define EV_FLASH_UNKNOWN_1  0xD1
+
 typedef enum
 {
     NONE                                    = 0x00000000,
@@ -40,10 +57,10 @@ typedef enum
     CHECK_CS                                = 0x00000005,
     GET_FINALIZE_INF                        = 0x00000006,
     RESTART                                 = 0x00000007,
-    DONE                                    = 0xFFFFFF9C,
-    ERROR                                   = 0xFFFFFF9D,
-    FCS_ERROR                               = 0xFFFFFF9E,
-    FLASH_NOT_AT_FF                         = 0xFFFFFF9F
+    FPC_DONE                                = 0xFFFFFF9C,
+    FPC_ERROR                               = 0xFFFFFF9D,
+    FPC_FCS_ERROR                           = 0xFFFFFF9E,
+    FPC_FLASH_NOT_AT_FF                     = 0xFFFFFF9F
 } cmd_type;
 
 #define FLASH_PROG_READY                   (0XF0)
@@ -76,20 +93,29 @@ typedef struct
 {
     prot_ver           				 protocolVersion;              //0x00000000
     command             			 commandDescr[2];              //0x00000004
-    uint8_t*                         dataBufferA;                  //0x0000002C
-    uint8_t*                         dataBufferB;                  //0x00000030
-    uint32_t                         fpcSize;                      //0x00000038
+    uint8_t*                         dataBufferA;                  //0x0000002C (0xA2000000)
+    uint8_t*                         dataBufferB;                  //0x00000030 (0xA2008000)
+    uint8_t*                         dataBufferC;                  //0x00000034 (0xA2010000)
+    uint32_t                         bufferSize;                   //0x00000038 (0x00008000)
 } progMap; //Size : 0x3C
+
+static inline uint32_t rda_bswap32(uint32_t v)
+{
+	return ((v & 0x000000FFu) << 24) |
+	       ((v & 0x0000FF00u) << 8)  |
+	       ((v & 0x00FF0000u) >> 8)  |
+	       ((v & 0xFF000000u) >> 24);
+}
 
 uint8_t* blStreamGen(command* cmd)
 {
 	uint8_t *data = malloc(0x14);
 	uint8_t* ptr = data;
-	add_uint32(&ptr, __builtin_bswap32(cmd->cmd));
-	add_uint32(&ptr, __builtin_bswap32(cmd->flashAddr));
-	add_uint32(&ptr, __builtin_bswap32(cmd->ramAddr));
-	add_uint32(&ptr, __builtin_bswap32(cmd->size));
-	add_uint32(&ptr, __builtin_bswap32(cmd->fcs));
+	add_uint32(&ptr, rda_bswap32(cmd->cmd));
+	add_uint32(&ptr, rda_bswap32(cmd->flashAddr));
+	add_uint32(&ptr, rda_bswap32(cmd->ramAddr));
+	add_uint32(&ptr, rda_bswap32(cmd->size));
+	add_uint32(&ptr, rda_bswap32(cmd->fcs));
 	cmd->bufferStrmSize = ptr - data;
 	return data;
 }

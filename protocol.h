@@ -45,7 +45,7 @@
 
 
 #define PACKET_START 				0xAD
-#define MAX_STREAM_SIZE 			0x1030 // MAX USB Capacity
+#define MAX_STREAM_SIZE 			0x1040 // Multiple of 64-byte USB FS bulk packet size
 #define MAX_DATA_SIZE 				0x1000
 
 // Structure for the USB packet
